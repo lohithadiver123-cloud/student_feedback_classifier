@@ -4,6 +4,9 @@
 .student_hmac_key
 .complaint_users.sqlite
 .cookie_password
+unclassified_log.jsonl
+synthesis_report.json
+faiss_index.bin
 __pycache__/
 *.py[cod]
 .venv/
