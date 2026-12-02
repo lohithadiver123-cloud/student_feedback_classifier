@@ -1,6 +1,9 @@
 .env
 .env.*
 !.env.example
+.student_hmac_key
+.complaint_users.sqlite
+.cookie_password
 __pycache__/
 *.py[cod]
 .venv/

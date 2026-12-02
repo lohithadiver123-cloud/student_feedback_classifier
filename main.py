@@ -1,16 +1,12 @@
 """
 main.py
-AI-Powered Student Complaint Classification System (Buffered Batch Hybrid Architecture)
+AI-Powered Student Complaint Classification System (Entity-Safe Buffered Batch Hybrid)
 
-Speed & Cost Optimization:
-1. FAISS Check First:
-   - If Cosine Similarity >= Threshold AND Room matches:
-     --> INSTANT FAISS HIT (Fast Path ⚡, 0 LLM calls, <5ms)
-2. Buffered Batching for FAISS Misses:
-   - If a complaint misses FAISS, it is added to a buffer.
-   - When the buffer reaches 10 complaints (or at the end of the dataset):
-     --> SINGLE LLM BATCH CALL (Processes all 10 in ONE network request! 🧠⚡)
-3. Persists categories and vectors across runs (use '--reset' flag to wipe and start fresh).
+Accuracy Architecture:
+1. Retrieves candidate categories but never assigns on FAISS similarity alone.
+2. Grounds the issue in the complaint and verifies room, faculty, target, issue, and text before matching.
+3. Routes uncertain and sensitive faculty reports to HOD review.
+4. Persists registry and vectors across runs (use '--reset' to clear old data and rebuild).
 """
 
 import sys
@@ -22,19 +18,21 @@ import category_manager
 import embeddings
 import vector_store
 import llm_pass
+import synthesis
+import unclassified_log
 
-# Load configuration
 load_dotenv()
 SIMILARITY_THRESHOLD = float(os.getenv("SIMILARITY_THRESHOLD", "0.80"))
-UNMATCHED_BATCH_SIZE = 10  # Waits until 10 misses accumulate to call LLM once
+MATCH_TEXT_SIMILARITY_THRESHOLD = float(os.getenv("MATCH_TEXT_SIMILARITY_THRESHOLD", "0.68"))
+UNMATCHED_BATCH_SIZE = 10
 
 REGISTRY_JSON = "category_registry.json"
 FAISS_INDEX_FILE = "faiss_index.bin"
 VECTOR_METADATA_FILE = "vector_metadata.json"
+UNCLASSIFIED_LOG = "unclassified_log.jsonl"
 
 RESET_INDEX = "--reset" in sys.argv
 
-# Determine dataset path
 DATASET_CSV = None
 for arg in sys.argv[1:]:
     if arg.endswith(".csv"):
@@ -42,7 +40,18 @@ for arg in sys.argv[1:]:
         break
 
 if not DATASET_CSV:
-    DATASET_CSV = os.getenv("DATASET_PATH", "complaints.csv")
+    DATASET_CSV = os.getenv("DATASET_PATH", "demo_faculty_complaints.csv")
+    if not DATASET_CSV.endswith(".csv") and os.path.exists(f"{DATASET_CSV}.csv"):
+        DATASET_CSV = f"{DATASET_CSV}.csv"
+
+
+def _resolve_entity(pre_val: str, llm_val: str) -> str:
+    """Prefer canonical pre-extracted entity if found; otherwise accept LLM-discovered entity."""
+    pre = str(pre_val or "General").strip()
+    llm_v = str(llm_val or "General").strip()
+    if pre != "General":
+        return pre
+    return llm_v if llm_v else "General"
 
 
 def process_unmatched_batch(
@@ -52,9 +61,8 @@ def process_unmatched_batch(
     vector_metadata: dict
 ) -> int:
     """
-    Sends a batch of up to 10 unmatched complaints to the LLM in ONE single API call.
-    Assigns/creates categories and indexes all vectors into FAISS.
-    Returns the number of categories created/updated.
+    Sends up to 10 unmatched complaints to the LLM in ONE single API call.
+    Assigns/creates categories with structured Entity + Location metadata and indexes vectors into FAISS.
     """
     if not unmatched_buffer:
         return 0
@@ -66,79 +74,178 @@ def process_unmatched_batch(
     print(f"🧠 BATCH LLM DISCOVERY: Sending {len(batch_complaints)} unmatched complaints to LLM in a SINGLE call...")
     print("-" * 75)
 
-    decisions = llm_pass.discover_categories_batch(batch_complaints, registry)
+    decisions = llm_pass.discover_categories_batch(
+        batch_complaints,
+        registry,
+        candidate_registry=llm_pass.build_candidate_registry(
+            registry,
+            faiss_index,
+            vector_metadata,
+            [
+                {
+                    "embedding": batch_embeddings[i],
+                    "entity_name": comp.get("entity_name", "General"),
+                    "room_number": comp.get("room_number", "General")
+                }
+                for i, comp in enumerate(batch_complaints)
+            ],
+            max_total=llm_pass.MAX_BATCH_LLM_CANDIDATES
+        )
+    )
 
-    # Process LLM decisions
-    for i, decision in enumerate(decisions):
-        comp = batch_complaints[i]
+    decisions_by_id = {
+        str(decision.get("complaint_id")): decision
+        for decision in decisions
+        if isinstance(decision, dict) and decision.get("complaint_id") is not None
+    }
+
+    for i, comp in enumerate(batch_complaints):
         emb = batch_embeddings[i]
         cid = comp["complaint_id"]
         raw_text = comp["complaint_text"]
-        room = comp["room_number"]
+        decision = decisions_by_id.get(str(cid))
+        if decision is None:
+            # Never shift a later model result onto this complaint. Retry only this ID.
+            fallback_room = comp.get("room_number", "General")
+            fallback_entity = comp.get("entity_name", "General")
+            single = llm_pass.classify_or_propose_category(
+                comp.get("clean_text") or raw_text, fallback_room, registry,
+                entity_name=fallback_entity, target_type=comp.get("target_type", "General"),
+                candidate_registry=llm_pass.build_candidate_registry(
+                    registry, faiss_index, vector_metadata,
+                    [{"embedding": emb, "entity_name": fallback_entity, "room_number": fallback_room}]
+                )
+            )
+            decision = {
+                **single,
+                "complaint_id": cid,
+                "matched_category_id": single.get("matched_category_id") or single.get("category_id"),
+            }
+
+        room = str(comp.get("room_number") or decision.get("room_number") or "General")
+        entity_name = data_clean.canonicalize_entity_name(
+            _resolve_entity(comp.get("entity_name", "General"), decision.get("entity_name", "General"))
+        )
+        target_type = comp.get("target_type", "General")
+        proposed_target = str(decision.get("target_type") or "").strip()
+        if proposed_target in {"Faculty", "Lab", "Classroom", "General"}:
+            target_type = proposed_target
+        faculty_whitelist_review = False
+        if str(target_type).casefold() == "faculty":
+            entity_name, faculty_whitelist_review = data_clean.resolve_faculty_entity(raw_text, entity_name)
 
         action = decision.get("action")
         matched_id = decision.get("matched_category_id")
-        proposed_name = decision.get("proposed_name", f"Issue in {room}")
-        proposed_desc = decision.get("proposed_description", f"Complaints regarding {room}")
+        issue_type = decision.get("issue_type") or decision.get("proposed_name") or f"Issue in {room}"
+        proposed_name = decision.get("proposed_name") or issue_type
+        proposed_desc = decision.get("proposed_description") or f"Complaints regarding {proposed_name}."
 
         assigned_cat_id = None
         method = None
 
-        # Check if LLM matched an existing category
-        if action == "MATCH" and matched_id and matched_id in registry:
-            existing_room = registry[matched_id].get("room_number")
-            if str(existing_room).strip().lower() == str(room).strip().lower():
+        # Verify LLM match respects BOTH room and entity isolation
+        requires_review = bool(decision.get("requires_review")) or faculty_whitelist_review or category_manager.requires_sensitive_review(
+            target_type, raw_text, issue_type
+        )
+        if action == "MATCH" and matched_id and matched_id in registry and not requires_review:
+            if category_manager.category_match_is_safe(
+                registry, matched_id, room, entity_name, target_type, issue_type,
+                faiss_index, vector_metadata, emb, MATCH_TEXT_SIMILARITY_THRESHOLD,
+            ):
                 assigned_cat_id = matched_id
                 method = f"🧠 LLM MATCH [{assigned_cat_id}]"
-                category_manager.increment_category_count(registry, assigned_cat_id, raw_text, REGISTRY_JSON)
+                category_manager.increment_category_count(
+                    registry, assigned_cat_id, raw_text, REGISTRY_JSON,
+                    student_id=comp.get("student_id")
+                )
 
-        # Check registry directly to avoid duplicate categories within same batch
+        if action == "MATCH" and not assigned_cat_id and not requires_review:
+            # The model's selected category failed a deterministic safety gate.
+            # Retry without candidates; if the model remains uncertain, keep it in review.
+            retry = llm_pass.classify_or_propose_category(
+                comp.get("clean_text") or raw_text, room, registry,
+                entity_name=entity_name, target_type=target_type,
+                candidate_registry={}, _grounding_retry=True,
+            )
+            decision = retry
+            requires_review = bool(retry.get("requires_review")) or category_manager.requires_sensitive_review(
+                target_type, raw_text, retry.get("issue_type", issue_type)
+            )
+            if str(target_type).casefold() == "faculty":
+                entity_name, whitelist_review = data_clean.resolve_faculty_entity(
+                    raw_text, retry.get("entity_name", entity_name)
+                )
+                requires_review = requires_review or whitelist_review
+            issue_type = retry.get("issue_type") or "Unclear Complaint - Needs Review"
+            proposed_name = retry.get("proposed_name") or issue_type
+            proposed_desc = retry.get("proposed_description") or f"Complaints regarding {proposed_name}."
+
         if not assigned_cat_id:
-            direct_match = category_manager.find_category_by_room_and_issue(registry, room, proposed_name)
-            if direct_match:
+            direct_match = None if requires_review else category_manager.find_category_by_room_and_issue(
+                registry, room, proposed_name, entity_name=entity_name,
+                issue_type=issue_type
+            )
+            if direct_match and category_manager.category_match_is_safe(
+                registry, direct_match, room, entity_name, target_type, issue_type,
+                faiss_index, vector_metadata, emb, MATCH_TEXT_SIMILARITY_THRESHOLD,
+            ):
                 assigned_cat_id = direct_match
                 method = f"🧠 BATCH MATCH [{assigned_cat_id}]"
-                category_manager.increment_category_count(registry, assigned_cat_id, raw_text, REGISTRY_JSON)
-            else:
-                # Create brand new category
+                category_manager.increment_category_count(
+                    registry, assigned_cat_id, raw_text, REGISTRY_JSON,
+                    student_id=comp.get("student_id")
+                )
+            if not assigned_cat_id:
                 assigned_cat_id = category_manager.add_category(
                     registry=registry,
                     category_name=proposed_name,
                     room_number=room,
                     description=proposed_desc,
                     example_complaint=raw_text,
+                    entity_name=entity_name,
+                    target_type=target_type,
+                    issue_type=issue_type,
+                    severity=decision.get("severity", "Medium"),
+                    urgency_reason=decision.get("urgency_reason", ""),
+                    recommended_owner=decision.get("recommended_owner", ""),
+                    severity_source=decision.get("severity_source", "llm"),
+                    student_id=comp.get("student_id"),
+                    requires_review=requires_review,
+                    is_demo=bool(comp.get("is_demo")),
                     filepath=REGISTRY_JSON
                 )
                 method = f"🧠 LLM NEW CATEGORY [{assigned_cat_id}]"
 
-        # Index vector into FAISS
         vector_store.add_complaint_vector(
             index=faiss_index,
             metadata=vector_metadata,
             embedding=emb,
             category_id=assigned_cat_id,
             room_number=room,
-            complaint_text=raw_text
+            complaint_text=raw_text,
+            entity_name=entity_name,
+            target_type=target_type
         )
 
-        print(f"  • [{cid}] {method}: '{registry[assigned_cat_id]['category_name']}'")
+        print(f"  • [{cid}] {method} ({target_type}: {entity_name}): '{registry[assigned_cat_id]['category_name']}' "
+              f"[{registry[assigned_cat_id].get('severity', 'Medium')}]")
 
-    print("-" * 75)
-    return len(decisions)
+    # Dynamic severity escalation is already applied per increment; persist once at batch end.
+    category_manager.save_registry(registry, REGISTRY_JSON)
+    return len(batch_complaints)
 
 
 def run_pipeline():
     print("=" * 80)
-    print("   AI-POWERED STUDENT COMPLAINT CLASSIFICATION SYSTEM (BUFFERED BATCH)")
+    print("   AI-POWERED STUDENT COMPLAINT CLASSIFICATION SYSTEM (ENTITY-AWARE)")
     print(f"   Target Dataset:          {DATASET_CSV}")
     print(f"   Cosine Sim Threshold:    {SIMILARITY_THRESHOLD}")
     print(f"   Buffer Batch Size:       {UNMATCHED_BATCH_SIZE} (Waits for 10 misses before calling LLM)")
     print(f"   Reset Mode:              {'ENABLED (Clean slate)' if RESET_INDEX else 'DISABLED (Persistent)'}")
     print("=" * 80)
 
-    # Reset if requested
     if RESET_INDEX:
-        print("\n[Notice] '--reset' flag detected. Resetting FAISS index and category registry...")
+        print("\n[Notice] '--reset' flag detected. Clearing old FAISS index, metadata, and category registry...")
         for stale_file in [REGISTRY_JSON, FAISS_INDEX_FILE, VECTOR_METADATA_FILE]:
             if os.path.exists(stale_file):
                 try:
@@ -146,31 +253,54 @@ def run_pipeline():
                 except Exception:
                     pass
 
-    # Load persistent store
     registry = category_manager.load_registry(REGISTRY_JSON)
+    if category_manager.normalize_registry_entities(registry):
+        category_manager.save_registry(registry, REGISTRY_JSON)
     faiss_index = vector_store.create_or_load_index(FAISS_INDEX_FILE)
     vector_metadata = vector_store.load_vector_metadata(VECTOR_METADATA_FILE)
+    merged_duplicates = False
+    for keep_id, merge_id in category_manager.find_exact_duplicate_pairs(registry):
+        if category_manager.merge_categories(
+            registry, merge_id, keep_id, REGISTRY_JSON, allow_unanchored=True
+        ):
+            vector_store.remap_category_vectors(vector_metadata, merge_id, keep_id)
+            merged_duplicates = True
+            print(f"[Registry] Merged exact duplicate {merge_id} into {keep_id}.")
+    if merged_duplicates:
+        vector_store.save_vector_metadata(vector_metadata, VECTOR_METADATA_FILE)
 
     print(f"[State] Currently loaded: {len(registry)} categories, {faiss_index.ntotal} FAISS vectors.")
 
-    # Load dataset
     print(f"\n[STAGE 1] Loading and cleaning dataset from '{DATASET_CSV}'...")
     if not os.path.exists(DATASET_CSV):
         print(f"[Error] Dataset file '{DATASET_CSV}' not found! Please check the file path.")
         return
 
-    complaints = data_clean.load_and_clean_complaints(DATASET_CSV)
-    print(f"✓ Successfully loaded and cleaned {len(complaints)} complaints.")
+    complaints, noise_records = data_clean.load_complaints_with_noise(DATASET_CSV)
+    demo_dataset = os.path.basename(DATASET_CSV).casefold() == "demo_faculty_complaints.csv"
+    for complaint in complaints:
+        complaint["is_demo"] = demo_dataset or str(complaint.get("complaint_id", "")).casefold().startswith("demo-")
+    logged_noise = unclassified_log.append_noise(noise_records, UNCLASSIFIED_LOG)
+    print(f"✓ Successfully loaded and cleaned {len(complaints)} actionable complaints.")
+    if noise_records:
+        print(
+            f"🧹 Noise filter: {len(noise_records)} item(s) skipped (praise/greetings/meaningless) "
+            f"and logged to '{UNCLASSIFIED_LOG}' ({logged_noise} written). "
+            "No categories or FAISS vectors were created for them."
+        )
+    split_messages = sum(1 for c in complaints if int(c.get("fragments_in_message", 1) or 1) > 1)
+    if split_messages:
+        print(f"✂️  Multi-complaint splitting: {split_messages} fragment(s) came from multi-issue messages.")
+    students_seen = {c.get("student_id") for c in complaints if c.get("student_id")}
+    if students_seen:
+        print(f"👥 Unique students detected in dataset: {len(students_seen)}")
 
     if not complaints:
         print("[Error] No valid complaints found to process. Exiting.")
         return
 
-    # -------------------------------------------------------------
-    # STAGE 2: Fast FAISS-First with Buffered Batch Fallback
-    # -------------------------------------------------------------
-    print("\n[STAGE 2] Processing Complaints (FAISS Immediate Hit -> Buffer Misses in Batches of 10)...")
-    
+    print("\n[STAGE 2] Processing Complaints (LLM Classification with Verified Match Gates)...")
+
     faiss_hit_count = 0
     llm_batch_call_count = 0
     unmatched_buffer = []
@@ -180,64 +310,26 @@ def run_pipeline():
         raw_text = item["complaint_text"]
         clean_text = item["clean_text"]
         room = item["room_number"]
+        entity_name = item.get("entity_name", "General")
+        target_type = item.get("target_type", "General")
 
-        # Step 2.1: Generate Embedding Vector
         query_emb = embeddings.generate_single_embedding(clean_text)
+        unmatched_buffer.append((item, query_emb))
+        print(f"[{idx}/{len(complaints)}] [{cid}] Queued for grounded classification - '{clean_text[:45]}...' [{target_type}: {entity_name} | {room}]")
 
-        faiss_matched = False
+        if len(unmatched_buffer) >= UNMATCHED_BATCH_SIZE:
+            llm_batch_call_count += 1
+            process_unmatched_batch(unmatched_buffer, registry, faiss_index, vector_metadata)
+            unmatched_buffer.clear()
 
-        # Step 2.2: Check FAISS Index FIRST
-        if faiss_index.ntotal > 0:
-            search_res = vector_store.search_nearest_complaint(faiss_index, vector_metadata, query_emb)
-            nearest_sim = search_res["similarity"]
-            nearest_cat = search_res["category_id"]
-            nearest_room = search_res["room_number"]
-
-            is_room_match = (str(nearest_room).strip().lower() == str(room).strip().lower())
-            is_sim_sufficient = (nearest_sim >= SIMILARITY_THRESHOLD)
-
-            if is_sim_sufficient and is_room_match:
-                # FAST PATH: Instant FAISS Hit!
-                faiss_matched = True
-                faiss_hit_count += 1
-                category_manager.increment_category_count(registry, nearest_cat, raw_text, REGISTRY_JSON)
-                
-                # Add vector to FAISS
-                vector_store.add_complaint_vector(
-                    index=faiss_index,
-                    metadata=vector_metadata,
-                    embedding=query_emb,
-                    category_id=nearest_cat,
-                    room_number=room,
-                    complaint_text=raw_text
-                )
-
-                print(f"[{idx}/{len(complaints)}] [{cid}] ⚡ FAISS HIT ({nearest_sim:.4f} >= {SIMILARITY_THRESHOLD}): [{nearest_cat}] '{registry[nearest_cat]['category_name']}'")
-
-        # Step 2.3: If FAISS missed, buffer the complaint
-        if not faiss_matched:
-            unmatched_buffer.append((item, query_emb))
-            print(f"[{idx}/{len(complaints)}] [{cid}] ⏳ FAISS MISS: Buffered ({len(unmatched_buffer)}/{UNMATCHED_BATCH_SIZE}) - '{raw_text[:50]}...' ({room})")
-
-            # When buffer reaches batch size, call LLM ONCE!
-            if len(unmatched_buffer) >= UNMATCHED_BATCH_SIZE:
-                llm_batch_call_count += 1
-                process_unmatched_batch(unmatched_buffer, registry, faiss_index, vector_metadata)
-                unmatched_buffer.clear()
-
-    # Step 2.4: Flush any remaining unmatched complaints at the end
     if len(unmatched_buffer) > 0:
         llm_batch_call_count += 1
         print(f"\n[Flushing Buffer] Processing final {len(unmatched_buffer)} unmatched complaints with LLM...")
         process_unmatched_batch(unmatched_buffer, registry, faiss_index, vector_metadata)
         unmatched_buffer.clear()
 
-    # Save final FAISS index & metadata
     vector_store.save_vector_store(faiss_index, vector_metadata, FAISS_INDEX_FILE, VECTOR_METADATA_FILE)
 
-    # -------------------------------------------------------------
-    # STAGE 3: Performance & Efficiency Statistics
-    # -------------------------------------------------------------
     print("\n" + "=" * 80)
     print("                     EFFICIENCY & PERFORMANCE SUMMARY")
     print("=" * 80)
@@ -246,21 +338,22 @@ def run_pipeline():
     faiss_pct = (faiss_hit_count / total_processed * 100) if total_processed else 0
 
     print(f"Total Complaints Processed:        {total_processed}")
-    print(f"⚡ Classified via FAISS (Fast):     {faiss_hit_count} ({faiss_pct:.1f}%) [0 LLM calls, <5ms each]")
-    print(f"⏳ Total FAISS Misses:              {total_misses}")
-    print(f"🧠 Total LLM Batch API Calls:      {llm_batch_call_count}  (Grouped in batches of {UNMATCHED_BATCH_SIZE}!)")
-    if total_misses > 0 and llm_batch_call_count > 0:
-        calls_saved = total_misses - llm_batch_call_count
-        print(f"🚀 API Calls Saved by Batching:    {calls_saved} calls saved ({calls_saved/total_misses*100:.1f}% reduction in network requests!)")
+    print(f"Reports processed with FAISS search only: {faiss_hit_count} (must remain 0)")
+    print(f"Reports sent for grounded classification: {total_misses}")
+    print(f"🧠 Total LLM Batch API Calls:      {llm_batch_call_count}  (Grouped in batches of {UNMATCHED_BATCH_SIZE})")
     print(f"Total Categories in Registry:      {len(registry)}")
     print(f"Total Vectors in FAISS Store:      {faiss_index.ntotal}")
+    print(f"Unique Student Reports (sum/cat):  {sum(category_manager.get_unique_student_count(c) for c in registry.values())}")
     print("=" * 80)
 
-    # -------------------------------------------------------------
-    # STAGE 4: Display Final Category Registry
-    # -------------------------------------------------------------
     print("\n[FINAL REGISTRY STATE]:")
     category_manager.display_registry(registry)
+
+    if "--no-synthesis" not in sys.argv:
+        print("\n[STAGE 3] Second-pass executive synthesis (HOD briefing, entity digests, duplicate audit)...")
+        synthesis.run_synthesis(registry)
+        print("Duplicate merges are proposals only — approve or reject them in the HOD dashboard.")
+
     print("Pipeline run completed successfully!")
 
 

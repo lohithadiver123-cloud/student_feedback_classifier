@@ -1,0 +1,45 @@
+{
+  "faculty": {
+    "Prof. Hemanth": ["hemanth", "hemant", "heamth", "prof hemanth", "prof. hemanth", "prof hemant", "prof. hemant"],
+    "Prof. Bharta": ["bharta", "bhartah", "prof bharta", "prof. bharta", "prof bhartah", "prof. bhartah"],
+    "Prof. Basva": ["basva", "basava", "prof basva", "prof. basva", "dr basva", "dr. basva", "basva mam", "basva ma'am", "basva sir"],
+    "Prof. Kulkarni": ["kulkarni", "kulkanri", "prof kulkarni", "prof. kulkarni", "porf. kulkarni", "dr kulkarni"],
+    "Prof. Iyer": ["iyer", "prof iyer", "prof. iyer", "dr iyer"],
+    "Dr. Joshi": ["joshi", "dr joshi", "dr. joshi", "prof joshi"],
+    "Dr. Menon": ["menon", "dr menon", "dr. menon", "prof menon"],
+    "Dr. Reddy": ["reddy", "dr reddy", "dr. reddy", "prof reddy"],
+    "Dr. Banerjee": ["banerjee", "dr banerjee", "dr. banerjee", "prof banerjee"],
+    "Prof. Nambiar": ["nambiar", "prof nambiar", "prof. nambiar", "dr nambiar"],
+    "Prof. Qureshi": ["qureshi", "prof qureshi", "prof. qureshi", "dr qureshi"],
+    "Prof. Surabhi": ["surabhi", "mrs surabhi", "mrs. surabhi", "ms surabhi", "ms. surabhi", "prof surabhi", "prof. surabhi", "surabhi madam", "surabhi ma'am"],
+    "Prof. Mohamed Thair Mirji": ["mohamed thair mirji", "mohammed thair mirji", "mohamed thair mirji", "mohammed thair mirji", "thair mirji", "mr mohamed thair mirji", "mr. mohamed thair mirji", "prof mohamed thair mirji", "prof. mohamed thair mirji", "mohamed thair mirji sir"],
+    "Prof. Jovian Deglus": ["jovian deglus", "jovian degulus", "jovian", "deglus", "mr jovian deglus", "mr. jovian deglus", "prof jovian deglus", "prof. jovian deglus"],
+    "Prof. Sanjay": ["mr sanjay", "mr. sanjay", "prof sanjay", "prof. sanjay", "sanjay sir"],
+    "Prof. Vinutha": ["vinutha", "ms vinutha", "ms. vinutha", "mrs vinutha", "mrs. vinutha", "prof vinutha", "prof. vinutha", "vinutha madam", "vinutha ma'am"],
+    "Prof. Syed": ["mr syed", "mr. syed", "prof syed", "prof. syed", "syed sir"],
+    "Prof. Nanda": ["mr nanda", "mr. nanda", "prof nanda", "prof. nanda", "nanda sir"]
+  },
+  "labs": {
+    "AI Lab 1": ["ai lab 1", "ailab 1"],
+    "AI Lab 2": ["ai lab 2", "ailab 2"],
+    "AI Lab": ["ai lab"],
+    "GPU Lab": ["gpu lab"],
+    "Data Science Lab": ["data science lab", "ds lab"],
+    "AIML Research Lab": ["aiml research lab", "aiml reesearch lab", "research lab"],
+    "Deep Learning Lab": ["deep learning lab", "dl lab"],
+    "ML Lab": ["ml lab"]
+  },
+  "special_venues": {
+    "Seminar Hall 2": ["seminar hall 2"],
+    "AIML Seminar Hall": ["aiml seminar hall", "seminar hall"],
+    "Department Smart Class": ["department smart class", "departmnt smarrt class", "smart class"],
+    "Tutorial Room 3": ["tutorial room 3"]
+  },
+  "classroom_codes": [
+    "101", "102", "107", "108", "109", "112", "115",
+    "201", "202", "203", "204", "205", "206", "210", "215",
+    "301", "302", "303", "305",
+    "5A", "5B", "5DS", "3A", "3B", "6A", "6B", "6DS",
+    "1F02", "2F02", "A-204", "B-110", "2A"
+  ]
+}
