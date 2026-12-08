@@ -58,7 +58,7 @@ cd ..
 
 The backend and frontend run in separate terminals, both started from the repository root (the frontend commands run from `frontend`).
 
-1. Create a root-level `.env` file and add a key for the LLM provider you intend to use. Supported key names include `GROQ_API_KEY`, `GROK_API_KEY`, `XAI_API_KEY`, and `OPENAI_API_KEY`. Optional model selection uses `LLM_MODEL` or `OPENAI_MODEL`. Do not commit `.env` or share provider keys.
+1. Copy `.env.example` to `.env` in the repository root and replace its provider-key placeholder with your own key. The local setup used `LLM_MODEL=openai/gpt-oss-120b` and `DATASET_PATH=demo_faculty_complaints.csv`; keep those if you want the same model choice and default batch input. Supported provider key names are `GROQ_API_KEY`, `GROK_API_KEY`, `XAI_API_KEY`, and `OPENAI_API_KEY`; configure only the provider you use. Optional model selection also accepts `OPENAI_MODEL`. Never commit `.env` or share provider keys.
 2. In terminal 1, start the API:
 
    ```sh
@@ -76,6 +76,8 @@ The backend and frontend run in separate terminals, both started from the reposi
 5. To create a staff or HOD account, run `python create_user.py` from the repository root and follow its prompts. Students can register through the app.
 
 LLM-backed classification/submission requires a valid provider key. Keep local databases and real complaint data private; the application creates SQLite data locally and `.gitignore` excludes its usual database and secret files.
+
+The local `.env` also had both `GROQ_API_KEY` and `GROK_API_KEY` configured; their values are intentionally not included in this repository. `OPENAI_API_KEY` was empty. It contained `SIMILARITY_THRESHOLD=0.80`, but the current code does not read that name, so it has no effect. The supported setting is `ISSUE_TYPE_SIMILARITY_THRESHOLD` (default `0.76`); set that variable if you intend to use `0.80`.
 
 ## Verify
 
