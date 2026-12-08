@@ -86,22 +86,10 @@ def normalize_registry_entities(registry: dict) -> bool:
 
 
 def issue_types_compatible(left: str, right: str) -> bool:
-    """Require a strong issue-label match before two categories can be combined."""
+    """Require an exact normalized issue-label match before two categories can be combined."""
     clean_left = re.sub(r"[^a-z0-9]+", " ", str(left or "").casefold()).strip()
     clean_right = re.sub(r"[^a-z0-9]+", " ", str(right or "").casefold()).strip()
-    if not clean_left or not clean_right:
-        return False
-    if clean_left == clean_right:
-        return True
-    try:
-        import numpy as np
-        import embeddings
-        vectors = embeddings.generate_embeddings([clean_left, clean_right])
-        similarity = float(np.dot(vectors[0], vectors[1]))
-        return similarity >= ISSUE_TYPE_SIMILARITY_THRESHOLD
-    except Exception as exc:
-        print(f"[Match Safety] Could not compare issue labels ({exc}); requiring exact text.")
-        return False
+    return bool(clean_left and clean_right and clean_left == clean_right)
 
 
 def requires_sensitive_review(target_type: str, complaint_text: str, issue_type: str = "") -> bool:
@@ -118,8 +106,7 @@ def requires_sensitive_review(target_type: str, complaint_text: str, issue_type:
 
 def category_match_is_safe(
     registry: dict, category_id: str, room_number: str, entity_name: str,
-    target_type: str, issue_type: str, index, metadata: dict, query_embedding,
-    text_threshold: float = 0.68,
+    target_type: str, issue_type: str,
 ) -> bool:
     """Fail-closed validation before attaching a complaint to an existing category."""
     info = registry.get(category_id)
@@ -134,18 +121,7 @@ def category_match_is_safe(
         return False
     if str(info.get("target_type", "General")).strip().casefold() != str(target_type or "General").strip().casefold():
         return False
-    if not issue_types_compatible(issue_type, info.get("issue_type") or info.get("category_name", "")):
-        return False
-    similarity = vector_store_similarity(index, metadata, query_embedding, category_id, room_number, stored_entity)
-    return similarity is not None and similarity >= text_threshold
-
-
-def vector_store_similarity(index, metadata, query_embedding, category_id, room_number, entity_name):
-    import vector_store
-    return vector_store.category_similarity(
-        index, metadata, query_embedding, category_id,
-        room_number=room_number, entity_name=entity_name,
-    )
+    return issue_types_compatible(issue_type, info.get("issue_type") or info.get("category_name", ""))
 
 
 def load_registry(filepath: str = REGISTRY_FILE) -> dict:

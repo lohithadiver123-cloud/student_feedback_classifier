@@ -1,0 +1,52 @@
+complaint_id,complaint_text,predicted_category_id,predicted_area,predicted_target_type,predicted_entity_name,predicted_room_number,predicted_is_sensitive,predicted_requires_review,predicted_severity,decision_method
+1,The Wi-Fi keeps disconnecting during machine learning lectures.,C1,infrastructure,General,General,General,false,false,High,LLM New Category
+2,The projector in Room 204 is too dim to read code from the back benches.,C2,infrastructure,Classroom,Room 204,Room 204,false,false,Medium,LLM New Category
+3,Three computers in AI Lab 1 take nearly ten minutes to start.,C3,infrastructure,Lab,AI Lab 1,AI Lab 1,false,false,Medium,LLM New Category
+4,The ceiling fan in Room 107 makes a loud rattling noise.,C4,infrastructure,Classroom,Room 107,Room 107,false,false,Low,LLM New Category
+5,The drinking water tap near the AIML department is not working.,C5,infrastructure,General,General,General,false,false,Low,LLM New Category
+6,The washroom outside Room 109 has no soap for most of the day.,C6,infrastructure,General,Room 109,Room 109,false,false,Low,LLM New Category
+7,The Python lab software is outdated and does not support the packages used in class.,C7,infrastructure,Lab,General,General,false,false,Medium,LLM New Category
+8,The air conditioner in Seminar Hall 2 is not cooling the room.,C8,infrastructure,Classroom,Seminar Hall 2,Seminar Hall 2,false,false,Medium,LLM New Category
+9,Students cannot access the department's shared GPU server after 4 PM.,C9,infrastructure,General,General,General,false,false,High,LLM New Category
+10,The classroom speakers in Room 301 produce crackling audio.,C10,infrastructure,Classroom,Room 301,Room 301,false,false,Medium,LLM New Category
+11,The library has very few updated books on deep learning.,C11,infrastructure,General,General,General,false,false,Medium,LLM New Category
+12,The attendance portal marked me absent even though I attended the morning lecture.,C12,attendance,General,General,General,false,false,Medium,LLM New Category
+13,The canteen runs out of food before the afternoon break ends.,C13,infrastructure,General,General,General,false,false,Low,LLM New Category
+14,The corridor lights near AI Lab 2 are not working.,C14,infrastructure,Lab,AI Lab 2,AI Lab 2,false,false,Medium,LLM New Category
+15,The lab assistant is often unavailable when students need help with system access.,C15,infrastructure,General,General,General,false,false,Medium,LLM New Category
+16,Internet speed in Room 205 drops whenever the whole class connects.,C16,infrastructure,Classroom,Room 205,Room 205,false,false,Medium,LLM New Category
+17,The chairs in Room 112 are broken and uncomfortable.,C17,infrastructure,Classroom,Room 112,Room 112,false,false,Low,LLM New Category
+18,The department timetable has two required labs scheduled at the same time.,C18,activities,General,General,General,false,false,High,LLM New Category
+19,The college bus regularly arrives late at the main gate.,C19,infrastructure,General,General,General,false,false,Low,LLM New Category
+20,The notice about the internal assessment was shared only a few hours before the exam.,C20,exam,General,General,General,false,false,High,LLM New Category
+21,The computers in Room 2A have no working headphones for speech recognition experiments.,C21,infrastructure,Classroom,Room 2A,Room 2A,false,false,Medium,LLM New Category
+22,The printer near the department office has been out of service for a week.,C22,infrastructure,General,General,General,false,false,Medium,LLM New Category
+23,The staircase near Block C becomes slippery after cleaning and has no warning sign.,C23,infrastructure,General,General,General,false,false,Critical,LLM New Category
+24,The AI lab closes before students can finish their assigned project work.,C24,activities,Lab,AI Lab,AI Lab,false,false,Medium,LLM New Category
+25,The classroom whiteboard in Room 206 is stained and difficult to write on.,C25,infrastructure,Classroom,Room 206,Room 206,false,false,Low,LLM New Category
+26,Several students are unable to log in to the learning management system.,C26,infrastructure,General,General,General,false,false,High,LLM New Category
+27,"The lab network blocks access to GitHub, which we need for assignments.",C27,infrastructure,General,General,General,false,false,Medium,LLM New Category
+28,The college website shows an incorrect date for the AIML practical exam.,C28,exam,General,General,General,false,false,Medium,LLM New Category
+29,The water cooler beside the library dispenses warm water.,C29,infrastructure,General,General,General,false,false,Low,LLM New Category
+30,The benches in Room 108 are too close together to move comfortably.,C30,infrastructure,Classroom,Room 108,Room 108,false,false,Low,LLM New Category
+31,The deep learning lab has only one GPU workstation for a large batch.,C31,infrastructure,Lab,Deep Learning Lab,Deep Learning Lab,false,false,Medium,LLM New Category
+32,The department projector does not have an HDMI adapter.,C32,infrastructure,General,General,General,false,false,Low,LLM New Category
+33,The lift in Block B has been out of service for several days.,C33,infrastructure,General,General,General,false,false,Medium,LLM New Category
+34,The corridor outside Room 210 smells strongly because the waste bin is not emptied.,C34,infrastructure,Classroom,Room 210,Room 210,false,false,Low,LLM New Category
+35,The machine learning assignment instructions do not mention the required dataset format.,C35,activities,General,General,General,false,false,Low,LLM New Category
+36,The faculty uploaded the lecture slides after the assignment deadline.,C36,activities,General,Unconfirmed faculty,General,false,false,Low,LLM New Category
+37,The lab computers frequently restart while students are running notebooks.,C37,infrastructure,General,Unconfirmed lab,General,false,false,Medium,LLM New Category
+38,The campus Wi-Fi login expires every few minutes.,C38,infrastructure,General,General,General,false,false,Medium,LLM New Category
+39,The fan above the last row in Room 303 is not rotating.,C39,infrastructure,Classroom,Room 303,Room 303,false,false,Low,LLM New Category
+40,The college portal does not allow students to download fee receipts.,C40,infrastructure,General,General,General,false,false,Medium,LLM New Category
+41,The AI lab has insufficient power sockets for students using laptops.,C41,infrastructure,Lab,AI Lab,AI Lab,false,true,Medium,HOD Review Queue (Match Uncertain)
+42,The seminar room booking system shows rooms as available when they are already occupied.,C42,activities,General,General,General,false,true,Medium,HOD Review Queue (Match Uncertain)
+43,The washroom near Block A has a leaking pipe.,C43,infrastructure,General,General,General,false,true,High,HOD Review Queue (Match Uncertain)
+44,The department has not announced the project evaluation schedule.,C44,exam,General,General,General,false,true,Medium,HOD Review Queue (Match Uncertain)
+45,The Python environment on lab computers is different from the version taught in class.,C45,infrastructure,General,General,General,false,true,Medium,HOD Review Queue (Match Uncertain)
+46,The biometric attendance machine near the AIML department often fails to recognize fingerprints.,C46,attendance,General,General,General,false,true,Medium,HOD Review Queue (Match Uncertain)
+47,The campus road between Block B,C47,infrastructure,General,General,General,false,true,Low,HOD Review Queue
+47,library has several potholes.,C48,other,General,General,General,false,true,Medium,HOD Review Queue
+48,The canteen payment QR code frequently fails to scan.,C49,other,General,General,General,false,true,Medium,HOD Review Queue
+49,The classroom in Room 115 becomes extremely hot during afternoon sessions.,C50,other,Classroom,Room 115,Room 115,false,true,Medium,HOD Review Queue
+50,The lab PCs do not have enough RAM to run the required neural network models.,C51,other,General,General,General,false,true,Medium,HOD Review Queue

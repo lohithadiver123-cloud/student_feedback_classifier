@@ -1,18 +1,18 @@
 """
 llm_pass.py
-Handles LLM-powered category & entity discovery for College / Academic Grievances.
-Supports Groq (Auto-detects active models), xAI Grok, and OpenAI.
-Separates Issue Type + Specific Entity (Faculty / Lab / Room) so HOD & Faculty views work seamlessly.
+LLM-only category, area, entity, and sensitivity classification for student complaints.
+Supports Groq, xAI Grok, and OpenAI (no embeddings or FAISS).
 """
 
 import json
 import os
 import re
+import time
 from dotenv import load_dotenv
 
 import data_clean
+import db
 
-# Load environment variables from .env
 load_dotenv()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
@@ -21,11 +21,9 @@ XAI_API_KEY = os.getenv("XAI_API_KEY", "").strip()
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
 CUSTOM_MODEL = os.getenv("LLM_MODEL", "").strip() or os.getenv("OPENAI_MODEL", "").strip()
 
-# Top-K category retrieval: only the closest existing categories (plus same entity/room
-# matches) are sent to the LLM, so prompt size stays flat as the registry grows.
-TOP_K_LLM_CANDIDATES = int(os.getenv("LLM_TOP_K_CANDIDATES", "15"))
-MAX_BATCH_LLM_CANDIDATES = int(os.getenv("LLM_MAX_BATCH_CANDIDATES", "40"))
 SEVERITY_LEVELS = ["Low", "Medium", "High", "Critical"]
+VALID_AREAS = db.VALID_AREAS
+VALID_TARGET_TYPES = ("Faculty", "Lab", "Classroom", "General")
 
 _CLIENT = None
 _PROVIDER = None
@@ -48,7 +46,8 @@ def get_llm_client():
     if groq_key:
         try:
             from groq import Groq
-            client = Groq(api_key=groq_key)
+            # Use our own rate-limit wait below instead of the SDK's opaque retries.
+            client = Groq(api_key=groq_key, max_retries=0)
 
             try:
                 available_models = [
@@ -68,7 +67,7 @@ def get_llm_client():
                     "llama-3.3-70b-versatile",
                     "llama-3.1-8b-instant",
                     "qwen/qwen3.8-27b",
-                    "mixtral-8x7b-32768"
+                    "mixtral-8x7b-32768",
                 ]
                 for p in preferred:
                     if p in available_models:
@@ -92,7 +91,7 @@ def get_llm_client():
     if xai_key:
         try:
             from openai import OpenAI
-            _CLIENT = OpenAI(api_key=xai_key, base_url="https://api.x.ai/v1")
+            _CLIENT = OpenAI(api_key=xai_key, base_url="https://api.x.ai/v1", max_retries=0)
             _PROVIDER = "xAI Grok"
             _MODEL = CUSTOM_MODEL or "grok-beta"
             print(f"[LLM Provider] Connected to xAI Grok API. Model: {_MODEL}")
@@ -103,7 +102,7 @@ def get_llm_client():
     if OPENAI_API_KEY:
         try:
             from openai import OpenAI
-            _CLIENT = OpenAI(api_key=OPENAI_API_KEY)
+            _CLIENT = OpenAI(api_key=OPENAI_API_KEY, max_retries=0)
             _PROVIDER = "OpenAI"
             _MODEL = CUSTOM_MODEL or "gpt-4o-mini"
             print(f"[LLM Provider] Connected to OpenAI API. Model: {_MODEL}")
@@ -114,132 +113,58 @@ def get_llm_client():
     return None, None, None
 
 
-# =====================================================================
-# Academic Taxonomy Fallback (Runs if API is unavailable)
-# =====================================================================
-
-ACADEMIC_TAXONOMY = [
-    (r"\b(?:gpu|cuda|vram|workstation|cnn|training|deep learning lab)\b",
-     "GPU & Computing Resource Bottleneck",
-     "Students reporting insufficient GPUs, CUDA errors, or training queue delays."),
-    (r"\b(?:pip\s+install|package|library|dependencies|filters? block)\b",
-     "Lab Network Blocking Python Packages",
-     "Firewall or network filtering preventing pip package installation."),
-    (r"\b(?:ram|hangs|restart|crash|slow|8\s*gb|boot)\b",
-     "Lab PC Slow Boot & System Crashes",
-     "Lab computers freezing, restarting during experiments, or booting slowly."),
-    (r"\b(?:socket|plug|charging|extension\s+board|power)\b",
-     "Dead Electrical Sockets / Charging Ports",
-     "Insufficient or non-functioning power outlets at student workstations."),
-    (r"\b(?:close|timing|5\s*pm|evening\s+access|night\s+access|weekend)\b",
-     "Early Lab Closure Restricting Work",
-     "Labs closing before long-running training or project sessions finish."),
-    (r"\b(?:quiz|marks|internal\s+test|uploaded|mid-sem|viva)\b",
-     "Delayed Quiz & Assessment Marks",
-     "Marks for quizzes, viva, or lab records not uploaded on time."),
-    (r"\b(?:coding\s+style|arbitrary|random|rubric|transparent)\b",
-     "Unclear Grading Rubric & Style Deductions",
-     "Students losing marks due to unannounced grading criteria."),
-    (r"\b(?:revaluation|paper\s+check|review\s+marks)\b",
-     "Unresponsive Revaluation Process",
-     "Unclear revaluation workflow and unanswered student queries."),
-    (r"\b(?:lab\s+record|ta|teaching\s+assistant|corrections?)\b",
-     "Delayed Lab Record Verification",
-     "Delays in lab record evaluation and feedback."),
-    (r"\b(?:guide|mentor|travelling|meet|guidance|co-guide)\b",
-     "Project Guide Inaccessibility",
-     "Faculty mentor unavailable or missing co-guide assignment."),
-    (r"\b(?:review\s+slots?|postponed|schedule|rescheduled)\b",
-     "Postponed Project Review Schedules",
-     "Project evaluation dates rescheduled without prior notice."),
-    (r"\b(?:fast|pace|theory|hands-on|coding\s+examples?|derivations?|practical)\b",
-     "Teaching Pace & Lack of Hands-on Coding",
-     "Lectures moving too fast or lacking practical coding examples."),
-    (r"\b(?:skipped|question\s+bank|portions?|syllabus)\b",
-     "Skipped Syllabus Topics in Exams",
-     "Topics skipped during classes appearing in exam question banks."),
-    (r"\b(?:elective|llm|prompt\s+design|mlops|docker|workshops?)\b",
-     "Demand for Modern AI Electives & Workshops",
-     "Requests for electives and workshops on LLMs, MLOps, and deployment."),
-    (r"\b(?:projector|dim|flicker|screen|hdmi|digital\s+board)\b",
-     "Projector / Display Malfunction",
-     "Classroom projector or digital board dim, flickering, or missing adapters."),
-    (r"\b(?:mic|microphone|sound|speaker|audio)\b",
-     "Audio & Microphone Malfunction",
-     "Classroom or seminar hall audio systems malfunctioning."),
-    (r"\b(?:fan|ac|air\s+conditioner|cooling|heat)\b",
-     "Fan / AC & Ventilation Issue",
-     "Non-working ceiling fans, AC cooling issues, or excessive classroom heat."),
-    (r"\b(?:water\s+dispenser|drinking\s+water|cooler|tap|leak|pipe)\b",
-     "Drinking Water / Plumbing Issue",
-     "Water dispensers empty/warm or leaking pipes and taps."),
-    (r"\b(?:chairs?|seats?|benches|broken\s+chair)\b",
-     "Broken Seating & Classroom Furniture",
-     "Damaged chairs or overcrowded benches in classrooms."),
-    (r"\b(?:wi-fi|wifi|disconnect|bandwidth|portal|login|jupyterhub|github)\b",
-     "Campus Wi-Fi & Portal Connectivity Issue",
-     "Wi-Fi disconnects, blocked GitHub, or LMS/JupyterHub login errors.")
-]
+def _is_rate_limit_error(error: Exception) -> bool:
+    if getattr(error, "status_code", None) == 429:
+        return True
+    response = getattr(error, "response", None)
+    return getattr(response, "status_code", None) == 429
 
 
-def _rule_based_topic_and_description(
-    complaint_text: str,
-    room_number: str,
-    entity_name: str = "General",
-    target_type: str = "General"
-) -> tuple[str, str, str]:
-    """
-    Returns (proposed_name, issue_type, description).
-    Ensures specific entity & room names are preserved cleanly.
-    """
-    t_lower = complaint_text.lower()
-    issue_type = "Unclear Complaint - Needs Review"
-    desc = "Student feedback requires manual review to identify the concrete issue."
+def _rate_limit_wait_seconds(error: Exception, attempt: int) -> float:
+    response = getattr(error, "response", None)
+    headers = getattr(response, "headers", {}) or {}
+    retry_after_ms = headers.get("retry-after-ms")
+    if retry_after_ms:
+        try:
+            return max(0.5, float(retry_after_ms) / 1000)
+        except (TypeError, ValueError):
+            pass
+    retry_after = headers.get("retry-after")
+    if retry_after:
+        try:
+            return max(0.5, float(retry_after))
+        except (TypeError, ValueError):
+            pass
 
-    for pattern, title, base_desc in ACADEMIC_TAXONOMY:
-        if re.search(pattern, t_lower):
-            issue_type = title
-            desc = base_desc
-            break
+    reset = headers.get("x-ratelimit-reset-tokens", "")
+    if reset:
+        units = {"ms": 0.001, "s": 1.0, "m": 60.0}
+        matches = re.findall(r"(\d+(?:\.\d+)?)(ms|s|m)", str(reset).casefold())
+        if matches:
+            return max(0.5, sum(float(value) * units[unit] for value, unit in matches))
 
-    if entity_name and entity_name != "General" and target_type == "Faculty":
-        if room_number and room_number != "General":
-            name = f"{entity_name} - {issue_type} - {room_number}"
-            desc = f"{desc} Specifically involves {entity_name} in {room_number}."
-        else:
-            name = f"{entity_name} - {issue_type}"
-            desc = f"{desc} Specifically involves {entity_name}."
-    elif room_number and room_number != "General":
-        name = f"{issue_type} - {room_number}"
-        desc = f"{desc} Located at {room_number}."
-    else:
-        name = issue_type
-
-    return name, issue_type, desc
+    return float(min(60, 2 ** (attempt + 1)))
 
 
-def _build_known_entities_hint() -> str:
-    cfg = data_clean.load_entities_config()
-    faculty_list = list(cfg.get("faculty", {}).keys())
-    labs_list = list(cfg.get("labs", {}).keys())
-    return (
-        f"Known Faculty Names (only these exact canonical faculty may be selected): {faculty_list}\n"
-        "Faculty name examples: 'Mrs Surabhi' -> 'Prof. Surabhi'; 'Mohammed Thair Mirji' -> 'Prof. Mohamed Thair Mirji'; 'Jovian Deglus' -> 'Prof. Jovian Deglus'; 'Sanjay sir' -> 'Prof. Sanjay'; 'Ms Vinutha' -> 'Prof. Vinutha'; 'Syed sir' -> 'Prof. Syed'; 'Nanda sir' -> 'Prof. Nanda'.\n"
-        "If a faculty complaint does not explicitly name exactly one listed person, do not guess or choose another person: use entity_name 'Unconfirmed faculty' (or 'Multiple faculty (review)' if several listed people are named) and action CREATE_NEW. This routes the complaint to HOD review.\n"
-        f"Known Labs: {labs_list}\n"
-        f"Classroom format examples: Room 101, Room 102, Room 201, Room 5A, Room 5B, Room 5DS, Room 3A, Room 6DS, Room 1F02, Room 2F02."
-    )
+def _chat_completion_with_rate_limit_retry(client, *, max_attempts: int = 10, **request):
+    """Retry temporary provider throttling, honoring reset headers when available."""
+    for attempt in range(max_attempts):
+        try:
+            return client.chat.completions.create(**request)
+        except Exception as error:
+            if not _is_rate_limit_error(error) or attempt == max_attempts - 1:
+                raise
+            delay = _rate_limit_wait_seconds(error, attempt)
+            print(f"[LLM Rate Limit] Waiting {delay:.1f}s for provider capacity, then retrying.")
+            time.sleep(delay)
 
 
-# =====================================================================
-# Severity, Ownership & Top-K Candidate Retrieval
-# =====================================================================
-
-OWNER_IT_DEPT = "IT Systems & Hardware Lab Administrator"
-OWNER_EXAM_DEPT = "Department Examination & Evaluation Committee"
-OWNER_MAINTENANCE = "Campus Maintenance & Estate Operations"
-OWNER_CURRICULUM = "Academic Curriculum & Faculty Coordinator"
-OWNER_ADMIN = "Department Administration"
+def _strip_json_fences(raw: str) -> str:
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
 
 
 def _normalize_severity(value, default: str = "Medium") -> str:
@@ -255,396 +180,100 @@ def _normalize_severity(value, default: str = "Medium") -> str:
         "Severe": "Critical",
         "Minor": "Low",
     }
-    if text in aliases:
-        return aliases[text]
-    if text:
-        print(f"[Severity Warning] Unknown model severity {value!r}; using {default}.")
-    return default
+    return aliases.get(text, default)
 
 
-def _fill_severity_fields(item: dict) -> dict:
-    """Ensures the LLM output always carries severity, urgency reason, owner and source."""
+def _normalize_area(value) -> str:
+    return db.normalize_area(value)
+
+
+def _fill_fields(item: dict) -> dict:
     item["severity"] = _normalize_severity(item.get("severity"))
+    item["area"] = _normalize_area(item.get("area"))
     item["urgency_reason"] = str(item.get("urgency_reason") or "").strip()
     item["recommended_owner"] = str(item.get("recommended_owner") or "").strip()
     item["severity_source"] = str(item.get("severity_source") or "llm")
+    item["is_sensitive"] = bool(item.get("is_sensitive", False))
+    item["unsure"] = bool(item.get("unsure", False))
     return item
 
 
-def evidence_is_grounded(complaint_text: str, evidence: str, issue_type: str) -> bool:
-    """Require an exact excerpt that is semantically related to the issue label."""
+def evidence_is_grounded(complaint_text: str, evidence: str, entity_name: str = "") -> bool:
+    """Verify the LLM cited an exact non-trivial substring from the complaint (no embeddings)."""
     normalize = lambda value: re.sub(r"[^a-z0-9]+", " ", str(value or "").casefold()).strip()
-    source, excerpt, topic = normalize(complaint_text), normalize(evidence), normalize(issue_type)
-    if not source or not excerpt or not topic or excerpt not in source:
+    source = normalize(complaint_text)
+    excerpt = normalize(evidence)
+    entity = normalize(entity_name)
+    if not source or len(excerpt) < 3 or excerpt not in source:
         return False
-    try:
-        import numpy as np
-        import embeddings
-        vectors = embeddings.generate_embeddings([excerpt, topic])
-        return float(np.dot(vectors[0], vectors[1])) >= float(
-            os.getenv("EVIDENCE_TOPIC_SIMILARITY_THRESHOLD", "0.38")
-        )
-    except Exception as exc:
-        print(f"[Grounding Warning] Could not verify evidence semantics ({exc}).")
+    if entity and entity != "general" and excerpt == entity:
         return False
+    return True
+
+
+def _build_known_entities_hint() -> str:
+    cfg = data_clean.load_entities_config()
+    faculty_list = list(cfg.get("faculty", {}).keys())
+    labs_list = list(cfg.get("labs", {}).keys())
+    return (
+        f"Known Faculty Names (only these exact canonical faculty may be selected): {faculty_list}\n"
+        "If a faculty complaint does not explicitly name exactly one listed person, do not guess: "
+        "set entity_name to 'Unconfirmed faculty' (or 'Multiple faculty (review)') and unsure=true.\n"
+        f"Known Labs: {labs_list}\n"
+        "Classroom format examples: Room 101, Room 107, Room 204, Room 5A, Room 5DS, Room 1F02."
+    )
 
 
 def _needs_review_decision(
     complaint_id: str | None,
+    complaint_text: str,
     entity_name: str,
     target_type: str,
     room_number: str,
+    reason: str = "Classifier could not verify issue; HOD review required.",
 ) -> dict:
-    """Safe fallback when the model cannot ground a specific issue in the text."""
     entity = data_clean.canonicalize_entity_name(entity_name or "General")
     issue = "Unclear Complaint - Needs Review"
     proposed = f"{entity} - {issue}" if entity != "General" else issue
     return {
         "complaint_id": complaint_id,
-        "action": "CREATE_NEW",
-        "category_id": None,
-        "matched_category_id": None,
         "entity_name": entity,
-        "target_type": target_type or "General",
+        "target_type": target_type if target_type in VALID_TARGET_TYPES else "General",
         "room_number": room_number or "General",
+        "area": db.infer_area_from_text(complaint_text, target_type),
         "issue_type": issue,
         "proposed_name": proposed,
-        "proposed_description": "The classifier could not verify a specific issue from the complaint. HOD review is required.",
+        "proposed_description": reason,
         "severity": "Medium",
-        "urgency_reason": "Classification needs human review before prioritization.",
+        "urgency_reason": "Requires HOD classification review.",
         "recommended_owner": "Head of Department (HOD)",
         "severity_source": "needs_review",
+        "is_sensitive": False,
+        "unsure": True,
         "requires_review": True,
     }
 
 
-def _fallback_severity_fields(complaint_text: str) -> tuple[str, str, str]:
-    """Rule-based severity used only when no LLM is reachable."""
-    text = str(complaint_text or "").lower()
-    if re.search(r"\b(hazard|fire|shock|live\s+wire|injur|unsafe|slippery|safety)\b", text):
-        return (
-            "Critical",
-            "Potential safety hazard, so it needs same-day campus action.",
-            OWNER_MAINTENANCE,
-        )
-    if re.search(r"\b(exam|exams|tomorrow|today|deadline|viva|result|results|credit|credits|graduat)\b", text):
-        return (
-            "High",
-            "Tied to an exam, result or credit deadline, so delay has academic consequences.",
-            OWNER_EXAM_DEPT,
-        )
-    if re.search(r"\b(gpu|server|wifi|wi-fi|internet|socket|power|portal|login|package|pip)\b", text):
-        return (
-            "High",
-            "Blocks routine lab or academic work until it is fixed.",
-            OWNER_IT_DEPT,
-        )
-    if re.search(r"\b(projector|mic|microphone|audio|fan|ac|water|chair|bench|light|lift)\b", text):
-        return (
-            "Medium",
-            "Facility issue that degrades classes or lab sessions but has a workaround.",
-            OWNER_MAINTENANCE,
-        )
-    return (
-        "Low",
-        "General feedback without an immediate academic or safety impact.",
-        OWNER_ADMIN,
-    )
-
-
-def _candidate_entry(cat_id: str, info: dict) -> dict:
-    """Compact prompt representation of a registry category."""
-    return {
-        "category_id": cat_id,
-        "category_name": info.get("category_name"),
-        "issue_type": info.get("issue_type", ""),
-        "target_type": info.get("target_type", "General"),
-        "entity_name": info.get("entity_name", "General"),
-        "room_number": info.get("room_number", "General"),
-        "description": info.get("description"),
-    }
-
-
-def build_candidate_registry(
-    existing_registry: dict,
-    faiss_index,
-    vector_metadata: dict,
-    queries: list[dict],
-    k: int | None = None,
-    max_total: int | None = None
-) -> dict:
-    """
-    Builds the compact candidate set used in an LLM prompt.
-
-    Each query is a dict with `embedding`, `entity_name` and `room_number`. For every query
-    we take the Top-K closest existing categories from FAISS and add every category that
-    shares the same entity_name or room_number, so the LLM can still match on identity even
-    when the embedding is weak.
-    """
-    import vector_store  # local import keeps llm_pass usable without FAISS installed
-
-    k = k or TOP_K_LLM_CANDIDATES
-    ordered_ids: list[str] = []
-    seen: set[str] = set()
-
-    def _add(cat_id: str) -> None:
-        if (
-            cat_id in existing_registry
-            and not existing_registry[cat_id].get("is_demo")
-            and cat_id not in seen
-        ):
-            seen.add(cat_id)
-            ordered_ids.append(cat_id)
-
-    for query in queries:
-        embedding = query.get("embedding")
-        if embedding is not None:
-            for hit in vector_store.search_top_k_categories(
-                faiss_index, vector_metadata, embedding, k=k
-            ):
-                _add(hit["category_id"])
-
-        entity = str(query.get("entity_name") or "General").strip().lower()
-        room = str(query.get("room_number") or "General").strip().lower()
-        for cat_id, info in existing_registry.items():
-            same_entity = entity != "general" and str(
-                info.get("entity_name", "General")
-            ).strip().lower() == entity
-            same_room = room != "general" and str(
-                info.get("room_number", "General")
-            ).strip().lower() == room
-            if same_entity or same_room:
-                _add(cat_id)
-
-    if not ordered_ids and existing_registry:
-        # No FAISS vectors yet (e.g. fresh index): fall back to a small slice of the registry.
-        ordered_ids = [
-            cat_id for cat_id, info in existing_registry.items()
-            if isinstance(info, dict) and not info.get("is_demo")
-        ][:k]
-
-    if max_total:
-        ordered_ids = ordered_ids[:max_total]
-
-    return {cat_id: existing_registry[cat_id] for cat_id in ordered_ids}
-
-
-# =====================================================================
-# LLM Category Discovery (Batches of up to 10)
-# =====================================================================
-
-def discover_categories_batch(
-    batch_complaints: list[dict],
-    existing_registry: dict,
-    candidate_registry: dict | None = None
-) -> list[dict]:
-    """
-    Processes up to 10 complaints in ONE LLM call.
-    Extracts structured (issue_type, target_type, entity_name, room_number, proposed_name,
-    proposed_description, severity, urgency_reason, recommended_owner).
-
-    `candidate_registry` is the Top-K subset returned by build_candidate_registry(); when it
-    is omitted the full registry is used (small registries only).
-    """
-    client, provider, model = get_llm_client()
-    prompt_registry = candidate_registry if candidate_registry is not None else existing_registry
-
-    if client:
-        try:
-            existing_summary = [
-                _candidate_entry(cid, cinfo)
-                for cid, cinfo in prompt_registry.items()
-            ]
-
-            entities_hint = _build_known_entities_hint()
-
-            prompt = f"""You are classifying student complaints into structured, actionable issue categories for an HOD and Faculty dashboard.
-
-{entities_hint}
-
-CLASSIFICATION RULES:
-1. Ignore greetings, signatures, urgency labels ("[High]"), typos, and slang. Classify the real underlying problem.
-2. Separate ISSUE from ENTITY and LOCATION:
-   - `issue_type`: Short, concrete problem name (e.g., "Teaching Pace Too Fast", "Delayed Quiz Marks", "Unresponsive to Project Emails", "Broken Ceiling Fan", "Insufficient Charging Ports", "GPU Queue Bottleneck").
-   - `target_type`: One of `"Faculty"`, `"Lab"`, `"Classroom"`, or `"General"`.
-   - `entity_name`: Specific person, lab, or classroom (e.g. `"Prof. Basva"`, `"Prof. Kulkarni"`, `"AI Lab 1"`, `"Room 5A"`, or `"General"`).
-   - `room_number`: Exact room/lab from input or text (e.g. `"Room 5A"`, `"AI Lab 1"`, `"Room 1F02"`, or `"General"`).
-3. FACULTY / PERSON RULE:
-   - Set `target_type` to `"Faculty"` only when the complaint is about that person's teaching, communication, supervision, or conduct.
-   - If a person is only mentioned as context for a lab, room, or equipment issue, target the actual issue and its location instead.
-   - Normalize faculty names using the known entity hints when possible.
-   - NEVER merge complaints about two DIFFERENT teachers (e.g. Prof. Basva vs Prof. Iyer)!
-4. LOCATION RULE:
-   - Complaints in different rooms/labs (e.g. Room 101 vs Room 102, Room 5A vs Room 5DS, AI Lab 1 vs AI Lab 2) MUST NEVER be merged!
-5. MATCH an existing category ONLY when ALL match:
-   a. Same `entity_name` (exact same person/lab/room); AND
-   b. Same `room_number`; AND
-   c. Same specific `issue_type` / corrective action.
-6. NEVER use umbrella names like "General Maintenance", "Miscellaneous", or "General Academic Grievance". For vague junk ("too many problems", "test"), use `issue_type`: "Unclear Complaint - Needs Review".
-7. Format `proposed_name` cleanly:
-   - For Faculty: `"<Entity> - <Issue Type>"` (or `"<Entity> - <Issue Type> - <Room>"` if room is given)
-   - For Room/Lab: `"<Issue Type> - <Room>"`
-   - For General: `"<Issue Type>"`
-8. Preserve input order and return exactly one object per input complaint.
-9. SEVERITY (true urgency, judged from meaning, never from keywords):
-   - `Critical`: safety hazard, or an exam / credit / graduation deadline is blocked right now.
-   - `High`: imminent academic deadline (exam, viva, submission within days) or core lab/teaching infrastructure unusable.
-   - `Medium`: recurring problem that degrades learning but has a workaround.
-   - `Low`: cosmetic, comfort, or optional improvement.
-   `urgency_reason` must be ONE short sentence citing the actual deadline/risk (e.g. "Exam is tomorrow and the marks portal is blocked"), never a list of keywords.
-   `recommended_owner` must name the single role/committee best placed to act (e.g. "IT Systems & Hardware Lab Administrator", "Department Examination & Evaluation Committee", or the faculty name for teaching issues).
-10. Add `evidence` as an exact short phrase copied from this complaint that directly supports `issue_type`. Never use a person's name alone as issue evidence.
-
-Existing Categories (Top {len(existing_summary)} candidates retrieved for this batch, out of {len(existing_registry)} total; only these may be matched):
-{json.dumps(existing_summary, indent=2)}
-
-Batch of Complaints to Process:
-{json.dumps(batch_complaints, indent=2)}
-
-Respond strictly with a valid JSON array only (no Markdown):
-[
-  {{
-    "complaint_id": "string",
-    "room_number": "string",
-    "entity_name": "string",
-    "target_type": "Faculty" | "Lab" | "Classroom" | "General",
-    "issue_type": "Short Specific Issue Title",
-    "evidence": "Exact short phrase from the complaint supporting the issue_type",
-    "action": "MATCH" or "CREATE_NEW",
-    "matched_category_id": "C1" or null,
-    "proposed_name": "Clean Executive Category Title",
-    "proposed_description": "Clear 1-2 sentence explanation for the HOD",
-    "severity": "Critical" | "High" | "Medium" | "Low",
-    "urgency_reason": "One sentence explaining the real-world urgency",
-    "recommended_owner": "Role / committee best placed to fix it"
-  }}
-]"""
-
-            response = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "You are a precise academic complaint classifier. Always output valid JSON array only."},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.0
-            )
-
-            raw_content = response.choices[0].message.content.strip()
-            if raw_content.startswith("```"):
-                raw_content = re.sub(r"^```(?:json)?\s*", "", raw_content)
-                raw_content = re.sub(r"\s*```$", "", raw_content)
-
-            parsed = json.loads(raw_content)
-            if isinstance(parsed, dict):
-                parsed = [parsed]
-            parsed = [_fill_severity_fields(item) for item in parsed if isinstance(item, dict)]
-            decisions_by_id = {
-                str(item.get("complaint_id")): item
-                for item in parsed if item.get("complaint_id") is not None
-            }
-            safe_results = []
-            for source in batch_complaints:
-                complaint_id = str(source.get("complaint_id"))
-                decision = decisions_by_id.get(complaint_id)
-                text = source.get("clean_text") or source.get("complaint_text", "")
-                if decision is not None:
-                    decision["entity_name"] = data_clean.canonicalize_entity_name(
-                        decision.get("entity_name") or source.get("entity_name", "General")
-                    )
-                if decision is None or not evidence_is_grounded(
-                    text,
-                    (decision or {}).get("evidence", ""),
-                    (decision or {}).get("issue_type", ""),
-                ):
-                    print(f"[Grounding] Reclassifying {complaint_id} without category suggestions.")
-                    single = classify_or_propose_category(
-                        text,
-                        source.get("room_number", "General"),
-                        existing_registry,
-                        entity_name=source.get("entity_name", "General"),
-                        target_type=source.get("target_type", "General"),
-                        candidate_registry={},
-                        _grounding_retry=True,
-                    )
-                    decision = {
-                        **single,
-                        "complaint_id": source.get("complaint_id"),
-                        "matched_category_id": single.get("matched_category_id") or single.get("category_id"),
-                    }
-                else:
-                    decision["complaint_id"] = source.get("complaint_id")
-                    decision["matched_category_id"] = decision.get("matched_category_id")
-                safe_results.append(decision)
-            print(f"[LLM API] Successfully processed batch using {provider} ({model}).")
-            return safe_results
-
-        except Exception as e:
-            print(f"[LLM Warning] {provider or 'API'} call failed ({e}). Falling back to local taxonomy logic.")
-
-    # Local Rule-based Discovery Fallback
-    results = []
-    for item in batch_complaints:
-        cid = item.get("complaint_id")
-        text = item.get("clean_text") or item.get("complaint_text")
-        room = item.get("room_number", "General")
-        entity = item.get("entity_name", "General")
-        t_type = item.get("target_type", "General")
-
-        prop_name, issue_type, prop_desc = _rule_based_topic_and_description(text, room, entity, t_type)
-        fb_severity, fb_reason, fb_owner = _fallback_severity_fields(text)
-
-        results.append({
-            "complaint_id": cid,
-            "room_number": room,
-            "entity_name": entity,
-            "target_type": t_type,
-            "issue_type": issue_type,
-            "action": "CREATE_NEW",
-            "matched_category_id": None,
-            "proposed_name": prop_name,
-            "proposed_description": prop_desc,
-            "severity": fb_severity,
-            "urgency_reason": fb_reason,
-            "recommended_owner": fb_owner,
-            "severity_source": "rule_fallback",
-            "requires_review": True,
-        })
-
-    return results
-
-
-# =====================================================================
-# LLM Single Complaint Classification
-# =====================================================================
-
-def classify_or_propose_category(
+def extract_complaint_details(
     complaint_text: str,
-    room_number: str,
-    existing_registry: dict,
+    room_number: str = "General",
     entity_name: str = "General",
     target_type: str = "General",
-    candidate_registry: dict | None = None,
-    _grounding_retry: bool = False,
 ) -> dict:
     """
-    Classifies a single complaint when FAISS misses or entities differ.
-
-    `candidate_registry` is the Top-K subset returned by build_candidate_registry(); when it
-    is omitted the full registry is used (small registries only).
+    Extract structured fields (target_type, entity_name, room_number, area,
+    is_sensitive, issue_type, severity, evidence, unsure) for one complaint.
+    If the LLM fails or is unsure, returns requires_review=True.
     """
     client, provider, model = get_llm_client()
-    prompt_registry = candidate_registry if candidate_registry is not None else existing_registry
+    if not client:
+        return _needs_review_decision(
+            None, complaint_text, entity_name, target_type, room_number,
+            reason="LLM unavailable; queued for HOD classification review.",
+        )
 
-    if client:
-        try:
-            candidates = [
-                _candidate_entry(cid, cinfo)
-                for cid, cinfo in prompt_registry.items()
-            ]
-
-            entities_hint = _build_known_entities_hint()
-
-            prompt = f"""You are classifying one student complaint into a structured, actionable category for an HOD and Faculty dashboard.
+    entities_hint = _build_known_entities_hint()
+    prompt = f"""You are classifying one student complaint for an AIML department dashboard.
 
 {entities_hint}
 
@@ -652,103 +281,297 @@ Student Complaint: "{complaint_text}"
 Pre-extracted Location / Room: "{room_number}"
 Pre-extracted Entity: "{entity_name}" (Type: {target_type})
 
-Existing Categories (Top {len(candidates)} closest candidates out of {len(existing_registry)} total; only these may be matched):
-{json.dumps(candidates, indent=2)}
+Rules:
+1. Ignore greetings, signatures, urgency labels, typos, and slang.
+2. Separate ISSUE from ENTITY and LOCATION:
+   - `target_type`: One of "Faculty", "Lab", "Classroom", or "General".
+     Set "Faculty" ONLY when the complaint is about that teacher's teaching, grading, availability, communication, or conduct.
+     If a teacher is only mentioned as context for equipment/room/Wi-Fi/exam scheduling, target the actual issue/location instead.
+   - `entity_name`: Specific canonical faculty name, lab name, room name, or "General".
+   - `room_number`: Exact room/lab (e.g. "Room 107", "AI Lab 1") or "General".
+3. `area`: Choose the single best area from:
+   - "attendance": attendance marking, updates, or shortage. Choose attendance even when ERP or a portal is mentioned.
+   - "exam": exams and exam timetables, IA/internal tests, internal marks, results, or hall tickets. Choose exam even when ERP or a portal is mentioned.
+   - "erp": ERP/student portal login, errors, pages not loading, or wrong portal data, except attendance and exam marks covered above.
+   - "infrastructure": rooms, labs, equipment, internet, water, cleanliness, and facilities such as projectors, fans, AC, lights, chairs, PCs, power, washrooms, lifts, and printers.
+   - "activities": events, clubs, fests, sports, and workshops.
+   - "other": anything else, including teaching quality.
+4. `is_sensitive`: Set true if the complaint alleges harassment, bias, abuse, discrimination, misconduct, bullying, threats, or insulting/offensive behavior. Otherwise false.
+5. `unsure`: Set true if the complaint is too vague, ambiguous, or contradictory to classify reliably.
+6. `issue_type`: Short concrete problem title (3-6 words). Never use "Miscellaneous" or "General Maintenance".
+7. `evidence`: Exact short phrase copied verbatim from the complaint supporting `issue_type` (never just a person's name).
+8. `severity`:
+   - "Critical": safety hazard or blocked exam/graduation right now.
+   - "High": imminent exam/submission deadline or core lab/teaching infrastructure unusable.
+   - "Medium": recurring issue degrading learning with a workaround.
+   - "Low": minor/cosmetic/comfort improvement.
+
+Return strictly valid JSON only (no Markdown):
+{{
+  "target_type": "Faculty" | "Lab" | "Classroom" | "General",
+  "entity_name": "string",
+  "room_number": "string",
+  "area": "attendance" | "exam" | "erp" | "infrastructure" | "activities" | "other",
+  "is_sensitive": true | false,
+  "unsure": true | false,
+  "issue_type": "Short Specific Issue Title",
+  "evidence": "Exact phrase from complaint",
+  "proposed_name": "Clean Category Title",
+  "proposed_description": "Clear 1-2 sentence summary",
+  "severity": "Critical" | "High" | "Medium" | "Low",
+  "urgency_reason": "One sentence explaining urgency",
+  "recommended_owner": "Role/committee best placed to fix it"
+}}"""
+
+    try:
+        response = _chat_completion_with_rate_limit_retry(
+            client,
+            model=model,
+            messages=[
+                {"role": "system", "content": "You are a precise academic complaint classifier. Respond with valid JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+        )
+        parsed = json.loads(_strip_json_fences(response.choices[0].message.content))
+        if not isinstance(parsed, dict):
+            return _needs_review_decision(None, complaint_text, entity_name, target_type, room_number)
+
+        parsed = _fill_fields(parsed)
+        resolved_entity = data_clean.canonicalize_entity_name(parsed.get("entity_name") or entity_name or "General")
+        parsed["entity_name"] = resolved_entity
+        if parsed.get("target_type") not in VALID_TARGET_TYPES:
+            parsed["target_type"] = target_type if target_type in VALID_TARGET_TYPES else "General"
+        if not str(parsed.get("room_number") or "").strip():
+            parsed["room_number"] = room_number or "General"
+
+        grounded = evidence_is_grounded(complaint_text, parsed.get("evidence", ""), resolved_entity)
+        parsed["requires_review"] = bool(parsed["unsure"]) or (not grounded)
+        if not grounded:
+            parsed["unsure"] = True
+        return parsed
+    except Exception as e:
+        print(f"[LLM Warning] {provider or 'API'} extraction failed ({e}). Routing to HOD review.")
+        return _needs_review_decision(
+            None, complaint_text, entity_name, target_type, room_number,
+            reason="LLM call failed; queued for HOD classification review.",
+        )
+
+
+def extract_complaints_batch(batch_complaints: list[dict]) -> list[dict]:
+    """
+    Extract structured fields for up to 10 complaints in ONE LLM call.
+    Any item that fails parsing or grounding falls back to single extraction / HOD review.
+    """
+    if not batch_complaints:
+        return []
+
+    client, provider, model = get_llm_client()
+    if not client:
+        return [
+            _needs_review_decision(
+                item.get("complaint_id"),
+                item.get("clean_text") or item.get("complaint_text", ""),
+                item.get("entity_name", "General"),
+                item.get("target_type", "General"),
+                item.get("room_number", "General"),
+                reason="LLM unavailable; queued for HOD classification review.",
+            )
+            for item in batch_complaints
+        ]
+
+    entities_hint = _build_known_entities_hint()
+    compact_inputs = [
+        {
+            "complaint_id": item.get("complaint_id"),
+            "text": item.get("clean_text") or item.get("complaint_text", ""),
+            "pre_room": item.get("room_number", "General"),
+            "pre_entity": item.get("entity_name", "General"),
+            "pre_target_type": item.get("target_type", "General"),
+        }
+        for item in batch_complaints
+    ]
+
+    prompt = f"""You are classifying a batch of student complaints for an AIML department dashboard.
+
+{entities_hint}
 
 Rules:
 1. Ignore greetings, signatures, urgency labels, typos, and slang.
-2. Set `target_type="Faculty"` only when the complaint is about that person's teaching, communication, supervision, or conduct. If a person is only mentioned as context for a lab, room, or equipment issue, target that actual issue and location instead. Normalize faculty names using the known entity hints. Never merge complaints about two different teachers.
-3. Never merge complaints from different rooms/labs (e.g. 101 vs 102, 5A vs 5DS, AI Lab 1 vs AI Lab 2).
-4. Choose MATCH only if an existing category has the EXACT SAME `entity_name`, SAME `room_number`, AND SAME `issue_type`.
-5. If no match, choose CREATE_NEW with a short, specific `issue_type` and clean `proposed_name`.
-6. For vague complaints ("too many problems", "test"), use `issue_type`: "Unclear Complaint - Needs Review".
-7. SEVERITY (true urgency, judged from meaning, never from keywords):
-   - `Critical`: safety hazard, or an exam / credit / graduation deadline blocked right now.
-   - `High`: imminent academic deadline (exam, viva, submission within days) or core lab/teaching infrastructure unusable.
-   - `Medium`: recurring problem that degrades learning but has a workaround.
-   - `Low`: cosmetic, comfort, or optional improvement.
-   `urgency_reason` must be ONE short sentence citing the actual deadline/risk, not a keyword list.
-   `recommended_owner` must name the single role/committee best placed to act.
-8. Add `evidence` as an exact short phrase copied from this complaint that directly supports `issue_type`. Never use a person's name alone as issue evidence.
+2. Set `target_type` to "Faculty", "Lab", "Classroom", or "General".
+   Set "Faculty" ONLY when the complaint is about that teacher's teaching, grading, availability, communication, or conduct.
+   If a teacher is only context for equipment/room/Wi-Fi/scheduling, target the actual issue/location.
+3. `area` MUST be one of: "attendance", "exam", "erp", "infrastructure", "activities", "other".
+   Attendance marking, updates, and shortages always use "attendance", even if ERP is mentioned.
+   Exams and exam timetables, IA/internal tests, internal marks, results, and hall tickets always use "exam", even if ERP is mentioned.
+   Use "erp" for portal login/errors/pages not loading/wrong portal data, except attendance and exam marks.
+   Use "infrastructure" for rooms, labs, equipment, internet, water, and cleanliness;
+   "activities" for events, clubs, fests, sports, and workshops; "other" for anything else, including teaching quality.
+4. `is_sensitive`: true if the complaint alleges harassment, bias, abuse, discrimination, misconduct, bullying, threats, or insulting behavior; otherwise false.
+5. `unsure`: true if the complaint is vague, ambiguous, or uncertain; otherwise false.
+6. `evidence`: exact short phrase copied from that complaint's text supporting `issue_type` (never just a person's name).
+7. Preserve input order and return one JSON object per `complaint_id`.
 
-Return strictly valid JSON only:
+Batch Inputs:
+{json.dumps(compact_inputs, indent=2)}
+
+Respond strictly with a valid JSON array only (no Markdown):
+[
+  {{
+    "complaint_id": "string",
+    "target_type": "Faculty" | "Lab" | "Classroom" | "General",
+    "entity_name": "string",
+    "room_number": "string",
+    "area": "attendance" | "exam" | "erp" | "infrastructure" | "activities" | "other",
+    "is_sensitive": true | false,
+    "unsure": true | false,
+    "issue_type": "Short Specific Issue Title",
+    "evidence": "Exact short phrase from text",
+    "proposed_name": "Clean Category Title",
+    "proposed_description": "Clear 1-2 sentence summary",
+    "severity": "Critical" | "High" | "Medium" | "Low",
+    "urgency_reason": "One sentence explaining urgency",
+    "recommended_owner": "Role/committee best placed to fix it"
+  }}
+]"""
+
+    try:
+        response = _chat_completion_with_rate_limit_retry(
+            client,
+            model=model,
+            messages=[
+                {"role": "system", "content": "You are a precise academic complaint classifier. Output a valid JSON array only."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+        )
+        parsed = json.loads(_strip_json_fences(response.choices[0].message.content))
+        if isinstance(parsed, dict):
+            parsed = [parsed]
+        by_id = {
+            str(item.get("complaint_id")): _fill_fields(item)
+            for item in parsed
+            if isinstance(item, dict) and item.get("complaint_id") is not None
+        }
+    except Exception as e:
+        if getattr(e, "status_code", None) == 429:
+            print(f"[LLM Warning] {provider or 'API'} rate limit reached. Sending this batch to HOD review.")
+            return [
+                _needs_review_decision(
+                    item.get("complaint_id"),
+                    item.get("clean_text") or item.get("complaint_text", ""),
+                    item.get("entity_name", "General"),
+                    item.get("target_type", "General"),
+                    item.get("room_number", "General"),
+                    reason="LLM provider rate limit reached; queued for HOD classification review.",
+                )
+                for item in batch_complaints
+            ]
+        print(f"[LLM Warning] {provider or 'API'} batch extraction failed ({e}). Falling back per item.")
+        by_id = {}
+
+    results = []
+    for source in batch_complaints:
+        cid = str(source.get("complaint_id"))
+        text = source.get("clean_text") or source.get("complaint_text", "")
+        pre_room = source.get("room_number", "General")
+        pre_entity = source.get("entity_name", "General")
+        pre_type = source.get("target_type", "General")
+
+        decision = by_id.get(cid)
+        if decision is None:
+            decision = extract_complaint_details(text, pre_room, pre_entity, pre_type)
+            decision["complaint_id"] = source.get("complaint_id")
+        else:
+            resolved_entity = data_clean.canonicalize_entity_name(decision.get("entity_name") or pre_entity or "General")
+            decision["entity_name"] = resolved_entity
+            if decision.get("target_type") not in VALID_TARGET_TYPES:
+                decision["target_type"] = pre_type if pre_type in VALID_TARGET_TYPES else "General"
+            if not str(decision.get("room_number") or "").strip():
+                decision["room_number"] = pre_room or "General"
+            grounded = evidence_is_grounded(text, decision.get("evidence", ""), resolved_entity)
+            if not grounded:
+                decision = extract_complaint_details(text, pre_room, pre_entity, pre_type)
+                decision["complaint_id"] = source.get("complaint_id")
+            else:
+                decision["requires_review"] = bool(decision.get("unsure"))
+        results.append(decision)
+    return results
+
+
+def decide_match_or_new(
+    complaint_text: str,
+    issue_type: str,
+    target_type: str,
+    entity_name: str,
+    room_number: str,
+    candidates: list[dict],
+) -> dict:
+    """
+    Given ONLY existing categories with the same target_type, entity_name, and room_number,
+    ask the LLM whether this complaint should MATCH one of them or create a NEW category.
+    If the LLM fails or is unsure, returns requires_review=True (never auto-merges).
+    """
+    if not candidates:
+        return {"action": "NEW", "category_id": None, "requires_review": False}
+
+    client, provider, model = get_llm_client()
+    if not client:
+        return {"action": "NEW", "category_id": None, "requires_review": True}
+
+    compact_candidates = [
+        {
+            "category_id": c["category_id"],
+            "category_name": c["category_name"],
+            "issue_type": c["issue_type"],
+            "area": c["area"],
+            "description": c["description"],
+        }
+        for c in candidates
+    ]
+    valid_ids = {c["category_id"] for c in candidates}
+
+    prompt = f"""Decide if this student complaint is the SAME specific problem as one of the existing categories below.
+All categories listed already share the same target_type ({target_type}), entity ({entity_name}), and room ({room_number}).
+
+Student Complaint: "{complaint_text}"
+Extracted Issue: "{issue_type}"
+
+Existing Categories for ({target_type}, {entity_name}, {room_number}):
+{json.dumps(compact_candidates, indent=2)}
+
+Rules:
+- Return action "MATCH" and the matching `category_id` ONLY if it is genuinely the same underlying issue / corrective action.
+- Return action "NEW" and `category_id`: null if it is a distinct issue.
+- Set `unsure`: true if you cannot tell confidently.
+
+Return strictly valid JSON only (no Markdown):
 {{
-  "action": "MATCH" or "CREATE_NEW",
-  "category_id": "C..." or null,
-  "entity_name": "string",
-  "target_type": "Faculty" | "Lab" | "Classroom" | "General",
-  "issue_type": "Short Specific Issue Title",
-  "evidence": "Exact short phrase from the complaint supporting the issue_type",
-  "proposed_name": "Clean Executive Category Title",
-  "proposed_description": "Clear 1-2 sentence explanation for the HOD",
-  "severity": "Critical" | "High" | "Medium" | "Low",
-  "urgency_reason": "One sentence explaining the real-world urgency",
-  "recommended_owner": "Role / committee best placed to fix it"
+  "action": "MATCH" | "NEW",
+  "category_id": "C..." | null,
+  "unsure": true | false
 }}"""
 
-            response = client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": "You are a precise complaint classification assistant. Always respond strictly in valid JSON."},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.0
-            )
-
-            raw = response.choices[0].message.content.strip()
-            if raw.startswith("```"):
-                raw = re.sub(r"^```(?:json)?\s*", "", raw)
-                raw = re.sub(r"\s*```$", "", raw)
-
-            parsed = json.loads(raw)
-            if not isinstance(parsed, dict):
-                return _needs_review_decision(None, entity_name, target_type, room_number)
-            parsed = _fill_severity_fields(parsed)
-            parsed["entity_name"] = data_clean.canonicalize_entity_name(
-                parsed.get("entity_name") or entity_name
-            )
-            if (
-                candidate_registry is not None
-                and parsed.get("action") == "MATCH"
-                and parsed.get("category_id") not in candidate_registry
-            ):
-                parsed["action"] = "CREATE_NEW"
-                parsed["category_id"] = None
-            if evidence_is_grounded(
-                complaint_text, parsed.get("evidence", ""), parsed.get("issue_type", "")
-            ):
-                return parsed
-            if not _grounding_retry:
-                print("[Grounding] Retrying without category suggestions.")
-                return classify_or_propose_category(
-                    complaint_text, room_number, existing_registry,
-                    entity_name=entity_name, target_type=target_type,
-                    candidate_registry={}, _grounding_retry=True,
-                )
-            return _needs_review_decision(
-                None, parsed.get("entity_name", entity_name),
-                parsed.get("target_type", target_type),
-                parsed.get("room_number", room_number),
-            )
-
-        except Exception as e:
-            print(f"[LLM Warning] {provider or 'API'} call failed ({e}). Using local fallback.")
-
-    prop_name, issue_type, prop_desc = _rule_based_topic_and_description(
-        complaint_text, room_number, entity_name, target_type
-    )
-    fb_severity, fb_reason, fb_owner = _fallback_severity_fields(complaint_text)
-    return {
-        "action": "CREATE_NEW",
-        "category_id": None,
-        "entity_name": entity_name,
-        "target_type": target_type,
-        "issue_type": issue_type,
-        "proposed_name": prop_name,
-        "proposed_description": prop_desc,
-        "severity": fb_severity,
-        "urgency_reason": fb_reason,
-        "recommended_owner": fb_owner,
-        "severity_source": "rule_fallback",
-        "requires_review": True,
-    }
+    try:
+        response = _chat_completion_with_rate_limit_retry(
+            client,
+            model=model,
+            messages=[
+                {"role": "system", "content": "You match complaints to exact existing issue categories. Respond with valid JSON only."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.0,
+        )
+        parsed = json.loads(_strip_json_fences(response.choices[0].message.content))
+        if not isinstance(parsed, dict) or parsed.get("unsure"):
+            return {"action": "NEW", "category_id": None, "requires_review": True}
+        action = str(parsed.get("action") or "").strip().upper()
+        cat_id = parsed.get("category_id")
+        if action == "MATCH" and cat_id in valid_ids:
+            return {"action": "MATCH", "category_id": cat_id, "requires_review": False}
+        if action == "NEW":
+            return {"action": "NEW", "category_id": None, "requires_review": False}
+        return {"action": "NEW", "category_id": None, "requires_review": True}
+    except Exception as e:
+        print(f"[LLM Warning] {provider or 'API'} match decision failed ({e}). Routing to HOD review.")
+        return {"action": "NEW", "category_id": None, "requires_review": True}
