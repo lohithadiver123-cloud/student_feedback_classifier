@@ -336,14 +336,24 @@ def test_coordinator_sees_area_complaints_including_other_faculty_but_never_sens
     exam_tab = {i["category_id"] for i in client.get("/api/complaints?tab=role:exam").json()["items"]}
     assert exam_tab == {ids["surabhi_exam"]}
 
-    # Coordinator can view & update non-sensitive exam complaint naming Surabhi
+    # Coordinator can view and update an individual non-sensitive exam grievance
     assert client.get(f"/api/complaints/{ids['surabhi_exam']}").status_code == 200
-    upd = client.patch(
+    assert client.patch(
         f"/api/complaints/{ids['surabhi_exam']}/status",
+        json={"status": "Resolved", "note": "Marks published"},
+    ).status_code == 400
+    with sqlite3.connect(db.resolve_db_path()) as connection:
+        report_id = connection.execute(
+            "SELECT id FROM complaints WHERE category_id = ?",
+            (ids["surabhi_exam"],),
+        ).fetchone()[0]
+    upd = client.patch(
+        f"/api/grievances/{report_id}/status",
         json={"status": "Resolved", "note": "Marks published"},
     )
     assert upd.status_code == 200
-    assert upd.json()["category"]["status"] == "Resolved"
+    assert upd.json()["grievance"]["status"] == "Resolved"
+    assert upd.json()["grievance"]["category_status"] == "Resolved"
 
     # Coordinator still CANNOT see sensitive complaint even though its area is 'exam'
     assert client.get(f"/api/complaints/{ids['sensitive']}").status_code == 403

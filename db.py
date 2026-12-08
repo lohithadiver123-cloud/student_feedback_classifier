@@ -336,13 +336,17 @@ def initialize(db_path: str | None = None) -> None:
         complaint_columns = {row["name"] for row in conn.execute("PRAGMA table_info(complaints)").fetchall()}
         if "grievance_status" not in complaint_columns:
             conn.execute("ALTER TABLE complaints ADD COLUMN grievance_status TEXT NOT NULL DEFAULT 'Open'")
-            conn.execute("""
-                UPDATE complaints
-                SET grievance_status = COALESCE(
-                    (SELECT status FROM categories WHERE categories.category_id = complaints.category_id),
-                    'Open'
-                )
-            """)
+            category_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(categories)").fetchall()
+            }
+            if "status" in category_columns:
+                conn.execute("""
+                    UPDATE complaints
+                    SET grievance_status = COALESCE(
+                        (SELECT status FROM categories WHERE categories.category_id = complaints.category_id),
+                        'Open'
+                    )
+                """)
         if "outcome" not in complaint_columns:
             conn.execute("ALTER TABLE complaints ADD COLUMN outcome TEXT NOT NULL DEFAULT ''")
         conn.execute("""

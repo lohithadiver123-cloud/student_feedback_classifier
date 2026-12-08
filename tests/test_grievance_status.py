@@ -88,7 +88,7 @@ def test_three_students_keep_individual_grievance_statuses(grievance_env):
     assert len(detail["complaints"]) == 3
     assert {item["category_id"] for item in detail["complaints"]} == {category_id}
     status_by_id = {item["id"]: item["status"] for item in detail["complaints"]}
-    assert status_by_id == {rows[0][0]: "Resolved", rows[1][0]: "Open", rows[2][0]: "Open"}
+    assert status_by_id == {rows[0][0]: "Resolved", rows[1][0]: "In Progress", rows[2][0]: "Open"}
     assert detail["category"]["complaint_count"] == 3
     assert detail["category"]["status"] == "In Progress"
     assert detail["category"]["status_counts"] == {"Open": 1, "In Progress": 1, "Resolved": 1}
